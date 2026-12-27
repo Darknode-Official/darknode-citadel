@@ -832,6 +832,194 @@ const THREAT_ACTORS = [
 ];
 
 // ========== MAIN RENDER ==========
+export function getAllLogs() {
+  var all = [];
+  SYSLOG_ENTRIES.forEach(function(e){all.push({ts:e.ts,format:'syslog',severity:e.severity,source:e.host,raw:e.msg,data:e});});
+  JSON_LOGS.forEach(function(e){all.push({ts:e.ts,format:'json',severity:'info',source:e.source,raw:JSON.stringify(e.data,null,2),data:e});});
+  CEF_LOGS.forEach(function(e){all.push({ts:e.ts,format:'cef',severity:'alert',source:'CEF',raw:e.raw,data:e});});
+  WINDOWS_EVENTS.forEach(function(e){all.push({ts:e.ts,format:'windows',severity:e.level==='Warning'?'warning':e.level==='Error'?'error':'info',source:e.computer,raw:'EventID:'+e.eventId+' '+e.msg,data:e});});
+  LEEF_LOGS.forEach(function(e){all.push({ts:e.ts,format:'leef',severity:'alert',source:'QRadar',raw:e.raw,data:e});});
+  ACCESS_LOGS.forEach(function(e){all.push({ts:e.ts,format:'access',severity:'info',source:'nginx',raw:e.raw,data:e});});
+  all.sort(function(a,b){return a.ts<b.ts?-1:a.ts>b.ts?1:0;});
+  return all;
+}
+
+// ========== RULE ENGINE (Rule Builder: test, save, export) ==========
+function globRe(v, whole) {
+  var body = v.split('*').map(function(x) { return x.replace(/[.+?^${}()|[\]\\]/g, '\\$&'); }).join('.*');
+  return new RegExp(whole ? '^' + body + '$' : body, 'is');
+}
+
+// Every field of a log as lowercase name -> values: structured data, key=value text and access-log columns.
+export function logFields(log) {
+  var f = Object.create(null);
+  function add(k, v) { k = String(k).toLowerCase(); if (v !== '' && v != null) (f[k] = f[k] || []).push(String(v)); }
+  (function walk(o, pre) {
+    Object.keys(o || {}).forEach(function(k) {
+      if (!pre && (k === 'raw' || k === 'msg' || k === 'ts')) return;
+      if (o[k] && typeof o[k] === 'object') walk(o[k], pre + k + '.');
+      else { add(k, o[k]); if (pre && pre !== 'data.') add((pre + k).replace(/^data\./, ''), o[k]); }
+    });
+  })(log.data, '');
+  if (log.format !== 'json' && log.format !== 'windows') {
+    var kv = /([A-Za-z]\w*)=(.*?)(?=\s+[A-Za-z]\w*=|[\t;]|$)/g, m;
+    while ((m = kv.exec(log.raw))) add(m[1], m[2].trim());
+  }
+  if (log.format === 'access' && (m = /^(\S+) \S+ (\S+) \[[^\]]*\] "(\S+) (\S+)[^"]*" (\d+) (\d+)/.exec(log.raw))) {
+    add('src', m[1]); if (m[2] !== '-') add('user', m[2]); add('method', m[3]); add('path', m[4]); add('status', m[5]); add('bytes', m[6]);
+  }
+  if (log.format === 'syslog' && (m = /\b(?:from|client) (?:IP=)?(\d+\.\d+\.\d+\.\d+)/.exec(log.raw))) add('src', m[1]);
+  if (f.eventid) f.eventcode = f.eventid;
+  add('computername', log.source); add('host', log.source);
+  return f;
+}
+
+var CORR_FIELDS = {
+  'Source IP': ['src', 'ipaddress', 'sourceaddress', 'sourceip', 'sourceipaddress', 'ip_address', 'rhost'],
+  'Destination IP': ['dst', 'destaddress', 'destinationip', 'destip'],
+  'Username': ['targetusername', 'subjectusername', 'usrname', 'suser', 'user', 'username', 'userprincipalname', 'process_username'],
+  'Hostname': ['computername'],
+  'Process Name': ['newprocessname', 'image', 'sproc', 'process_name', 'processname', 'application']
+};
+function corrValue(f, field) {
+  var name = CORR_FIELDS[field].find(function(n) { return f[n]; });
+  if (!name) return '';
+  var v = f[name][0];
+  if (field === 'Username' || field === 'Process Name') v = v.split(/[\\/]/).pop();
+  if (field === 'Hostname') v = v.split('.')[0];
+  return v.toLowerCase();
+}
+
+function eventTest(label) {
+  var id = /^EventID (\d+)/.exec(label);
+  if (id) return function(l, f) { return !!f.eventid && f.eventid[0] === id[1]; };
+  return {
+    'IDS Alert': function(l) { return /suricata|snort|IPS signature|Intrusion Prevention/i.test(l.raw); },
+    'Firewall Block': function(l) { return /UFW BLOCK|Denied (TCP|UDP)|act=(deny|dropped|block)/i.test(l.raw); },
+    'DNS Query': function(l) { return /\bquery: \S+ IN\b/.test(l.raw); },
+    'Network Connection (Outbound)': function(l, f) { return !!f.eventid && (f.eventid[0] === '3' || (f.eventid[0] === '5156' && /outbound/i.test((f.direction || [''])[0]))); },
+    'File Access': function(l, f) { return !!f.eventid && (f.eventid[0] === '4663' || f.eventid[0] === '5145'); },
+    'Data Transfer >10MB': function(l, f) { return Object.keys(f).some(function(k) { return /bytes|^out$/.test(k) && Number(f[k][0]) > 10e6; }); }
+  }[label];
+}
+
+// A match: at least `threshold` Event A logs, then Event B, all sharing the field value and inside the window.
+export function testCorrelation(rule, logs) {
+  var isA = eventTest(rule.eventA), isB = eventTest(rule.eventB), win = rule.minutes * 60000, groups = {}, out = [];
+  logs.forEach(function(l) {
+    var f = logFields(l), key = corrValue(f, rule.field);
+    if (key) (groups[key] = groups[key] || []).push({log: l, t: Date.parse(l.ts), a: isA(l, f), b: isB(l, f)});
+  });
+  Object.keys(groups).forEach(function(key) {
+    groups[key].forEach(function(b) {
+      if (!b.b) return;
+      var before = groups[key].filter(function(a) { return a !== b && a.a && a.t <= b.t && b.t - a.t <= win; });
+      if (before.length >= rule.threshold) out.push({key: key, count: before.length, start: before[0].log.ts, end: b.log.ts, logs: before.map(function(x) { return x.log; }).concat(b.log)});
+    });
+  });
+  return out.sort(function(x, y) { return x.end < y.end ? -1 : 1; });
+}
+
+// The supported query language: field=value (with * wildcards), != > < >= <=, plain words, "quotes", NOT, OR,
+// then optionally | stats count by a, b and | where count > N. Terms are ANDed; OR joins the terms next to it.
+export function parseQuery(text) {
+  var parts = [], cur = '', quoted = false;
+  String(text || '').split('').forEach(function(ch) { if (ch === '"') quoted = !quoted; if (ch === '|' && !quoted) { parts.push(cur); cur = ''; } else cur += ch; });
+  parts.push(cur);
+  if (quoted) return {error: 'A quote is not closed.'};
+  var q = {groups: [], by: null, op: null, n: 0, ignored: []}, neg = false, join = false, bad = '';
+  (parts[0].match(/(?:[^\s"]|"[^"]*")+/g) || []).forEach(function(tok) {
+    if (bad) return;
+    if (/^AND$/.test(tok)) return;
+    if (/^NOT$/.test(tok)) { neg = !neg; return; }
+    if (/^OR$/.test(tok)) { if (!q.groups.length || join || neg) bad = 'OR needs a term on both sides.'; join = true; return; }
+    if (/^\(|\)$/.test(tok) && !/"/.test(tok)) { bad = 'Parentheses are not supported here.'; return; }
+    var m = /^([\w.]+)(!=|>=|<=|=|>|<)(.*)$/.exec(tok), val = (m ? m[3] : tok).replace(/"/g, '');
+    if (m && !val) { bad = 'Nothing after ' + m[1] + m[2]; return; }
+    if (m && /^(index|sourcetype)$/i.test(m[1])) { if (join || neg) bad = m[1] + ' cannot be used with OR or NOT here.'; q.ignored.push(tok); return; }
+    if (m && /[<>]/.test(m[2]) && isNaN(Number(val))) { bad = m[1] + m[2] + ' needs a number.'; return; }
+    var term = {field: m ? m[1] : '', op: m ? (m[2] === '!=' ? '=' : m[2]) : '', value: val, neg: neg !== !!(m && m[2] === '!=')};
+    if (join) q.groups[q.groups.length - 1].push(term); else q.groups.push([term]);
+    join = neg = false;
+  });
+  if (!bad && (join || neg)) bad = 'The search ends with ' + (join ? 'OR' : 'NOT') + '.';
+  if (!bad && !q.groups.length) bad = 'Write a search first, for example EventCode=4625';
+  parts.slice(1).forEach(function(p) {
+    if (bad) return;
+    var st = /^\s*stats\s+count\s+by\s+([\w.]+(?:\s*,\s*[\w.]+|\s+[\w.]+)*)\s*$/i.exec(p), wh = /^\s*where\s+count\s*(>=|<=|>|<|=)\s*(\d+)\s*$/i.exec(p);
+    if (st && !q.by) q.by = st[1].split(/[\s,]+/);
+    else if (wh && q.by && !q.op) { q.op = wh[1]; q.n = Number(wh[2]); }
+    else bad = 'Not supported here: |' + p.trimEnd() + '. Use "| stats count by field", then "| where count > 3".';
+  });
+  return bad ? {error: bad} : q;
+}
+function cmp(a, op, b) { return op === '>' ? a > b : op === '<' ? a < b : op === '>=' ? a >= b : op === '<=' ? a <= b : a === b; }
+
+export function testDetection(query, logs) {
+  var q = parseQuery(query);
+  if (q.error) return q;
+  q.groups.forEach(function(g) { g.forEach(function(t) { if (!t.field || t.op === '=') t.re = globRe(t.value, !!t.field); }); });
+  var hits = logs.map(function(l) { return {log: l, f: logFields(l)}; }).filter(function(x) {
+    return q.groups.every(function(g) {
+      return g.some(function(t) {
+        var ok = !t.field ? t.re.test(x.log.raw) : (x.f[t.field.toLowerCase()] || []).some(function(v) { return t.op === '=' ? t.re.test(v) : cmp(Number(v), t.op, Number(t.value)); });
+        return ok !== t.neg;
+      });
+    });
+  });
+  var res = {hits: hits.map(function(x) { return x.log; }), ignored: q.ignored, rows: null};
+  if (q.by) {
+    var rows = {};
+    hits.forEach(function(x) {
+      var vals = q.by.map(function(k) { return (x.f[k.toLowerCase()] || [''])[0]; });
+      if (vals.indexOf('') !== -1) return; // like stats: a log without the field is not counted
+      var id = JSON.stringify(vals); (rows[id] = rows[id] || {values: vals, count: 0}).count++;
+    });
+    res.by = q.by;
+    res.rows = Object.keys(rows).map(function(k) { return rows[k]; }).filter(function(r) { return !q.op || cmp(r.count, q.op, q.n); }).sort(function(a, b) { return b.count - a.count; });
+  }
+  return res;
+}
+
+var SIGMA_SOURCE = {
+  'Windows Events': 'product: windows\n    service: security', 'Linux Syslog': 'product: linux\n    service: syslog', 'Firewall/IDS': 'category: firewall',
+  'EDR': 'category: process_creation', 'DNS Logs': 'category: dns', 'Proxy/WAF': 'category: proxy', 'Cloud Audit': 'product: aws\n    service: cloudtrail', 'Email Gateway': 'category: email'
+};
+export function toSigma(rule, id) {
+  var q = parseQuery(rule.logic);
+  if (q.error) return q;
+  var y = function(v) { return "'" + String(v).replace(/'/g, "''") + "'"; };
+  var OPS = {'>': '|gt', '<': '|lt', '>=': '|gte', '<=': '|lte', '=': ''}, det = '', cond = [], n = 0;
+  var line = function(t) {
+    if (!t.field) return y(t.value);
+    var name = /^eventcode$/i.test(t.field) ? 'EventID' : t.field;
+    return name + OPS[t.op] + ': ' + (/^\d+$/.test(t.value) ? t.value : y(t.value.replace(/\\(?=[*?\\])/g, '\\\\')));
+  };
+  q.groups.forEach(function(g) {
+    var names = g.map(function(t) {
+      var nm = (t.neg ? 'filter_' : 'selection_') + (++n);
+      det += '    ' + nm + ':\n        ' + (t.field ? line(t) : '- ' + line(t)) + '\n';
+      return (t.neg ? 'not ' : '') + nm;
+    });
+    cond.push(names.length > 1 ? '(' + names.join(' or ') + ')' : names[0]);
+  });
+  return {yaml: 'title: ' + y(rule.name) + '\nid: ' + id + '\nstatus: experimental\n' +
+    (rule.mitre ? 'tags:\n    - attack.' + rule.mitre.toLowerCase() + '\n' : '') +
+    'logsource:\n    ' + SIGMA_SOURCE[rule.source] + '\ndetection:\n' + det + '    condition: ' + cond.join(' and ') + '\nlevel: ' + rule.severity.toLowerCase() + '\n' +
+    (q.by ? '# Not included: count by ' + q.by.join(', ') + (q.op ? ' where count ' + q.op + ' ' + q.n : '') + '. Set it up as a Sigma correlation rule with a time span.\n' : '')};
+}
+
+var RULES_KEY = 'citadel.rules.v1';
+function loadRules(kind) {
+  try { var all = JSON.parse(localStorage.getItem(RULES_KEY)); return all && Array.isArray(all[kind]) ? all[kind] : []; } catch (_) { return []; }
+}
+function storeRules(kind, list) {
+  try {
+    var all = {correlation: loadRules('correlation'), detection: loadRules('detection')};
+    all[kind] = list; localStorage.setItem(RULES_KEY, JSON.stringify(all)); return true;
+  } catch (_) { return false; }
+}
+
 export function renderCitadel(main) {
   var activeTab = 'dashboard';
   var logFilter = {format:'all',severity:'all',search:'',source:'all'};
@@ -843,16 +1031,46 @@ export function renderCitadel(main) {
   var selectedSigma = null;
   var correlationTest = null;
 
-  function getAllLogs() {
-    var all = [];
-    SYSLOG_ENTRIES.forEach(function(e){all.push({ts:e.ts,format:'syslog',severity:e.severity,source:e.host,raw:e.msg,data:e});});
-    JSON_LOGS.forEach(function(e){all.push({ts:e.ts,format:'json',severity:'info',source:e.source,raw:JSON.stringify(e.data,null,2),data:e});});
-    CEF_LOGS.forEach(function(e){all.push({ts:e.ts,format:'cef',severity:'alert',source:'CEF',raw:e.raw,data:e});});
-    WINDOWS_EVENTS.forEach(function(e){all.push({ts:e.ts,format:'windows',severity:e.level==='Warning'?'warning':e.level==='Error'?'error':'info',source:e.computer,raw:'EventID:'+e.eventId+' '+e.msg,data:e});});
-    LEEF_LOGS.forEach(function(e){all.push({ts:e.ts,format:'leef',severity:'alert',source:'QRadar',raw:e.raw,data:e});});
-    ACCESS_LOGS.forEach(function(e){all.push({ts:e.ts,format:'access',severity:'info',source:'nginx',raw:e.raw,data:e});});
-    all.sort(function(a,b){return a.ts<b.ts?-1:a.ts>b.ts?1:0;});
-    return all;
+  function msg(text, bad) { return '<div style="font-size:.68rem;margin-top:10px;color:' + (bad ? '#ff9100' : 'var(--txt)') + '">' + esc(text) + '</div>'; }
+  function logLines(logs) {
+    return logs.slice(0, 25).map(function(l) {
+      return '<div class="ct-log-line"><span class="ct-log-ts">' + esc(l.ts.slice(11, 19)) + '</span><span class="ct-log-src">' + esc(l.source) + '</span><span class="ct-log-msg">' + esc(l.raw.slice(0, 200)) + '</span></div>';
+    }).join('') + (logs.length > 25 ? msg('Showing 25 of ' + logs.length + '.') : '');
+  }
+
+  // Rule Builder forms: Save, Test, Load and Delete. Saved rules stay in this browser.
+  function wireBuilder(box, kind, acts) {
+    var out = box.querySelector('[data-out]'), saved = box.querySelector('[data-saved]');
+    function read() { var r = {}; box.querySelectorAll('[data-f]').forEach(function(el) { r[el.dataset.f] = el.value.trim(); }); return r; }
+    function list() {
+      var rules = loadRules(kind);
+      saved.innerHTML = rules.length ? '<div style="font-size:.62rem;color:var(--mut);text-transform:uppercase;margin:12px 0 4px">Saved rules (this browser)</div>' + rules.map(function(r, i) {
+        return '<div style="display:flex;gap:8px;align-items:center;margin-bottom:4px;font-size:.68rem"><span style="flex:1;min-width:0;overflow-wrap:anywhere">' + esc(r.name) + '</span>' +
+          '<button class="ct-btn ct-btn-ghost" data-load="' + i + '">Load</button><button class="ct-btn ct-btn-ghost" data-del="' + i + '">Delete</button></div>';
+      }).join('') : '';
+    }
+    box.addEventListener('click', function(e) {
+      var b = e.target.closest('button'); if (!b) return;
+      var rules = loadRules(kind), r;
+      if (b.dataset.act === 'save') {
+        r = read();
+        if (!r.name) { out.innerHTML = msg('Give the rule a name first.', true); return; }
+        var q = kind === 'detection' ? parseQuery(r.logic) : {};
+        if (q.error) { out.innerHTML = msg(q.error, true); return; }
+        var at = rules.findIndex(function(x) { return x.name === r.name; });
+        if (at === -1) rules.push(r); else rules[at] = r;
+        out.innerHTML = storeRules(kind, rules) ? msg((at === -1 ? 'Saved ' : 'Updated ') + r.name + '.') : msg('This browser is blocking storage, so the rule was not saved.', true);
+        list();
+      } else if (b.dataset.load) {
+        r = rules[b.dataset.load]; if (!r) { list(); return; }
+        box.querySelectorAll('[data-f]').forEach(function(el) { if (r[el.dataset.f] != null) el.value = r[el.dataset.f]; });
+        out.innerHTML = msg('Loaded ' + r.name + '.');
+      } else if (b.dataset.del) {
+        r = rules.splice(b.dataset.del, 1)[0]; storeRules(kind, rules); list();
+        if (r) out.innerHTML = msg('Deleted ' + r.name + '.');
+      } else if (acts[b.dataset.act]) out.innerHTML = acts[b.dataset.act](read());
+    });
+    list();
   }
 
   function render() {
@@ -1649,21 +1867,21 @@ export function renderCitadel(main) {
           '</div>' +
         '</div>' +
 
-        '<div class="ct-panel">' +
+        '<div class="ct-panel" id="ct-corr-builder">' +
           '<div class="ct-panel-h">Rule Builder</div>' +
           '<div class="ct-panel-b">' +
             '<div style="margin-bottom:10px">' +
               '<label style="font-size:.62rem;color:var(--mut);text-transform:uppercase;display:block;margin-bottom:4px">Rule Name</label>' +
-              '<input type="text" class="ct-inp" placeholder="My Correlation Rule">' +
+              '<input type="text" class="ct-inp" data-f="name" aria-label="Rule name" placeholder="My Correlation Rule">' +
             '</div>' +
             '<div style="margin-bottom:10px">' +
               '<label style="font-size:.62rem;color:var(--mut);text-transform:uppercase;display:block;margin-bottom:4px">Description</label>' +
-              '<input type="text" class="ct-inp" placeholder="Describe what this rule detects...">' +
+              '<input type="text" class="ct-inp" data-f="description" aria-label="Description" placeholder="Describe what this rule detects...">' +
             '</div>' +
             '<div class="ct-grid2" style="margin-bottom:10px">' +
               '<div>' +
                 '<label style="font-size:.62rem;color:var(--mut);text-transform:uppercase;display:block;margin-bottom:4px">Event A (Trigger)</label>' +
-                '<select class="ct-sel" style="width:100%">' +
+                '<select data-f="eventA" aria-label="Event A" class="ct-sel" style="width:100%">' +
                   '<option>EventID 4625 - Failed Login</option>' +
                   '<option>EventID 4624 - Successful Login</option>' +
                   '<option>EventID 4688 - Process Created</option>' +
@@ -1676,7 +1894,7 @@ export function renderCitadel(main) {
               '</div>' +
               '<div>' +
                 '<label style="font-size:.62rem;color:var(--mut);text-transform:uppercase;display:block;margin-bottom:4px">Event B (Follow-up)</label>' +
-                '<select class="ct-sel" style="width:100%">' +
+                '<select data-f="eventB" aria-label="Event B" class="ct-sel" style="width:100%">' +
                   '<option>EventID 4624 - Successful Login</option>' +
                   '<option>EventID 4672 - Priv Assigned</option>' +
                   '<option>EventID 4688 - Process Created</option>' +
@@ -1691,7 +1909,7 @@ export function renderCitadel(main) {
             '<div class="ct-grid3" style="margin-bottom:10px">' +
               '<div>' +
                 '<label style="font-size:.62rem;color:var(--mut);text-transform:uppercase;display:block;margin-bottom:4px">Time Window</label>' +
-                '<select class="ct-sel" style="width:100%">' +
+                '<select data-f="window" aria-label="Time window" class="ct-sel" style="width:100%">' +
                   '<option>1 minute</option>' +
                   '<option>5 minutes</option>' +
                   '<option selected>10 minutes</option>' +
@@ -1702,11 +1920,11 @@ export function renderCitadel(main) {
               '</div>' +
               '<div>' +
                 '<label style="font-size:.62rem;color:var(--mut);text-transform:uppercase;display:block;margin-bottom:4px">Threshold (Event A)</label>' +
-                '<input type="number" class="ct-inp" value="5" min="1" max="1000">' +
+                '<input type="number" data-f="threshold" aria-label="Threshold" class="ct-inp" value="5" min="1" max="1000">' +
               '</div>' +
               '<div>' +
                 '<label style="font-size:.62rem;color:var(--mut);text-transform:uppercase;display:block;margin-bottom:4px">Severity</label>' +
-                '<select class="ct-sel" style="width:100%">' +
+                '<select data-f="severity" aria-label="Severity" class="ct-sel" style="width:100%">' +
                   '<option>Critical</option>' +
                   '<option selected>High</option>' +
                   '<option>Medium</option>' +
@@ -1716,7 +1934,7 @@ export function renderCitadel(main) {
             '</div>' +
             '<div style="margin-bottom:10px">' +
               '<label style="font-size:.62rem;color:var(--mut);text-transform:uppercase;display:block;margin-bottom:4px">Correlation Field (must match between events)</label>' +
-              '<select class="ct-sel" style="width:100%">' +
+              '<select data-f="field" aria-label="Correlation field" class="ct-sel" style="width:100%">' +
                 '<option>Source IP</option>' +
                 '<option>Destination IP</option>' +
                 '<option>Username</option>' +
@@ -1725,9 +1943,10 @@ export function renderCitadel(main) {
               '</select>' +
             '</div>' +
             '<div style="display:flex;gap:8px">' +
-              '<button class="ct-btn">Save Rule</button>' +
-              '<button class="ct-btn ct-btn-ghost">Test Rule</button>' +
+              '<button class="ct-btn" data-act="save">Save Rule</button>' +
+              '<button class="ct-btn ct-btn-ghost" data-act="test">Test Rule</button>' +
             '</div>' +
+            '<div data-out role="status"></div><div data-saved></div>' +
           '</div>' +
         '</div>' +
       '</div>' +
@@ -1820,6 +2039,18 @@ export function renderCitadel(main) {
         renderCorrelation(c);
       };
     });
+
+    wireBuilder(c.querySelector('#ct-corr-builder'), 'correlation', {
+      test: function(r) {
+        var n = parseInt(r.threshold, 10);
+        if (!(n >= 1 && n <= 1000)) return msg('The threshold must be a number from 1 to 1000.', true);
+        var found = testCorrelation({eventA: r.eventA, eventB: r.eventB, field: r.field, threshold: n, minutes: r.window === '1 hour' ? 60 : parseInt(r.window, 10)}, getAllLogs());
+        return msg(found.length ? found.length + (found.length === 1 ? ' match' : ' matches') + ' in the sample logs.' : 'No match in the sample logs. Try a lower threshold or a longer window.') +
+          found.slice(0, 20).map(function(m) {
+            return '<div style="font-size:.65rem;margin-top:8px">' + esc(r.field) + ' <b>' + esc(m.key) + '</b>: Event A x' + m.count + ', then Event B, ' + m.start.slice(11, 19) + ' to ' + m.end.slice(11, 19) + '</div>' + logLines(m.logs);
+          }).join('');
+      }
+    });
   }
 
   // ========== DETECTION RULES ==========
@@ -1898,7 +2129,7 @@ export function renderCitadel(main) {
             '</div>' +
           '</div>' +
         '</div>' +
-      '</div>';
+      '</div>' +
 
       '<div class="ct-panel" style="margin-top:12px">' +
         '<div class="ct-panel-h">Detection Coverage by MITRE Tactic</div>' +
@@ -1931,17 +2162,17 @@ export function renderCitadel(main) {
         '</div>' +
       '</div>' +
 
-      '<div class="ct-panel" style="margin-top:12px">' +
+      '<div class="ct-panel" style="margin-top:12px" id="ct-det-builder">' +
         '<div class="ct-panel-h">Rule Builder</div>' +
         '<div class="ct-panel-b">' +
           '<div class="ct-grid2" style="margin-bottom:10px">' +
             '<div>' +
               '<label style="font-size:.62rem;color:var(--mut);text-transform:uppercase;display:block;margin-bottom:4px">Rule Name</label>' +
-              '<input type="text" class="ct-inp" placeholder="My Detection Rule">' +
+              '<input type="text" class="ct-inp" data-f="name" aria-label="Rule name" placeholder="My Detection Rule">' +
             '</div>' +
             '<div>' +
               '<label style="font-size:.62rem;color:var(--mut);text-transform:uppercase;display:block;margin-bottom:4px">Rule Type</label>' +
-              '<select class="ct-sel" style="width:100%">' +
+              '<select data-f="type" aria-label="Rule type" class="ct-sel" style="width:100%">' +
                 '<option>Threshold</option>' +
                 '<option>Pattern Match</option>' +
                 '<option>Behavioral</option>' +
@@ -1953,7 +2184,7 @@ export function renderCitadel(main) {
           '<div class="ct-grid3" style="margin-bottom:10px">' +
             '<div>' +
               '<label style="font-size:.62rem;color:var(--mut);text-transform:uppercase;display:block;margin-bottom:4px">Data Source</label>' +
-              '<select class="ct-sel" style="width:100%">' +
+              '<select data-f="source" aria-label="Data source" class="ct-sel" style="width:100%">' +
                 '<option>Windows Events</option>' +
                 '<option>Linux Syslog</option>' +
                 '<option>Firewall/IDS</option>' +
@@ -1966,7 +2197,7 @@ export function renderCitadel(main) {
             '</div>' +
             '<div>' +
               '<label style="font-size:.62rem;color:var(--mut);text-transform:uppercase;display:block;margin-bottom:4px">Severity</label>' +
-              '<select class="ct-sel" style="width:100%">' +
+              '<select data-f="severity" aria-label="Severity" class="ct-sel" style="width:100%">' +
                 '<option>Critical</option>' +
                 '<option>High</option>' +
                 '<option>Medium</option>' +
@@ -1975,24 +2206,48 @@ export function renderCitadel(main) {
             '</div>' +
             '<div>' +
               '<label style="font-size:.62rem;color:var(--mut);text-transform:uppercase;display:block;margin-bottom:4px">MITRE Technique</label>' +
-              '<input type="text" class="ct-inp" placeholder="T1059.001">' +
+              '<input type="text" class="ct-inp" data-f="mitre" aria-label="MITRE technique" placeholder="T1059.001">' +
             '</div>' +
           '</div>' +
           '<div style="margin-bottom:10px">' +
             '<label style="font-size:.62rem;color:var(--mut);text-transform:uppercase;display:block;margin-bottom:4px">Detection Logic</label>' +
-            '<textarea class="ct-textarea" placeholder="index=windows EventCode=4688 NewProcessName=*powershell.exe* CommandLine=*-enc*\n| stats count by SubjectUserName, ComputerName\n| where count > 3" style="min-height:100px;font-family:inherit"></textarea>' +
+            '<textarea data-f="logic" aria-label="Detection logic" class="ct-textarea" placeholder="index=windows EventCode=4688 NewProcessName=*powershell.exe* CommandLine=*-enc*\n| stats count by SubjectUserName, ComputerName\n| where count > 3" style="min-height:100px;font-family:inherit"></textarea>' +
           '</div>' +
           '<div style="margin-bottom:10px">' +
             '<label style="font-size:.62rem;color:var(--mut);text-transform:uppercase;display:block;margin-bottom:4px">Response Action</label>' +
-            '<input type="text" class="ct-inp" placeholder="Alert + Isolate Host + Collect Artifacts">' +
+            '<input type="text" class="ct-inp" data-f="response" aria-label="Response action" placeholder="Alert + Isolate Host + Collect Artifacts">' +
           '</div>' +
           '<div style="display:flex;gap:8px">' +
-            '<button class="ct-btn">Save Rule</button>' +
-            '<button class="ct-btn ct-btn-ghost">Test Against Logs</button>' +
-            '<button class="ct-btn ct-btn-ghost">Export as Sigma</button>' +
+            '<button class="ct-btn" data-act="save">Save Rule</button>' +
+            '<button class="ct-btn ct-btn-ghost" data-act="test">Test Against Logs</button>' +
+            '<button class="ct-btn ct-btn-ghost" data-act="sigma">Export as Sigma</button>' +
           '</div>' +
+          '<div data-out role="status"></div><div data-saved></div>' +
         '</div>' +
       '</div>';
+
+    wireBuilder(c.querySelector('#ct-det-builder'), 'detection', {
+      test: function(r) {
+        var res = testDetection(r.logic, getAllLogs());
+        if (res.error) return msg(res.error, true);
+        var note = res.ignored.length ? ' ' + res.ignored.join(' ') + ' was ignored: the sample logs have no index.' : '';
+        var n = res.hits.length;
+        if (!res.rows) return msg(n + (n === 1 ? ' sample log matches.' : ' sample logs match.') + note) + logLines(res.hits);
+        return msg(n + (n === 1 ? ' sample log matches' : ' sample logs match') + ' the search, ' + res.rows.length + (res.rows.length === 1 ? ' group passes.' : ' groups pass.') + note) +
+          (res.rows.length ? '<div style="overflow-x:auto"><table class="ct-tbl"><thead><tr>' + res.by.map(function(b) { return '<th>' + esc(b) + '</th>'; }).join('') + '<th>Count</th></tr></thead><tbody>' +
+            res.rows.slice(0, 50).map(function(x) { return '<tr>' + x.values.map(function(v) { return '<td>' + esc(v) + '</td>'; }).join('') + '<td>' + x.count + '</td></tr>'; }).join('') + '</tbody></table></div>' : '');
+      },
+      sigma: function(r) {
+        if (!r.name) return msg('Give the rule a name first.', true);
+        if (r.mitre && !/^T\d{4}(\.\d{3})?$/i.test(r.mitre)) return msg('The MITRE technique should look like T1059.001.', true);
+        var out = toSigma(r, crypto.randomUUID());
+        if (out.error) return msg(out.error, true);
+        var a = document.createElement('a'), url = URL.createObjectURL(new Blob([out.yaml], {type: 'text/yaml'}));
+        a.href = url; a.download = (r.name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'rule') + '.yml'; a.click();
+        setTimeout(function() { URL.revokeObjectURL(url); }, 1000);
+        return msg('Saved to your downloads as ' + a.download) + '<pre style="overflow:auto;max-height:260px;font-size:.62rem;margin:6px 0 0">' + esc(out.yaml) + '</pre>';
+      }
+    });
 
     c.querySelectorAll('[data-sidx]').forEach(function(card) {
       card.onclick = function() {

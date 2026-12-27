@@ -12,8 +12,8 @@ CITADEL is a browser-based Security Operations Center (SOC) simulator built enti
 
 - **SOC Dashboard** -- Alert feed, severity heatmap (24h grid), MTTD/MTTR gauges, analyst workload board
 - **Log Explorer** -- Multi-format log viewer (syslog, JSON, CEF, LEEF, Windows Event, access logs) with search and filtering
-- **Correlation Engine** -- 8 example event chains (IF event A + event B within a time window THEN alert) and a rule-builder form (its Save and Test buttons are not wired up yet)
-- **Detection Rules** -- 40 detection rules, 15 of them with Sigma YAML, Splunk SPL, and Elastic KQL versions
+- **Correlation Engine** -- 8 example event chains (IF event A + event B within a time window THEN alert) and a rule builder that runs your rule against the sample logs and saves it in the browser
+- **Detection Rules** -- 40 detection rules, 15 of them with Sigma YAML, Splunk SPL, and Elastic KQL versions. The rule builder tests a search against the sample logs, saves it and exports it as Sigma. It understands `field=value` with `*`, `!=`, `<`, `>`, `NOT`, `OR`, `| stats count by` and `| where count >`
 - **Alert Triage** -- Full workflow: New, Investigating, Escalated, Resolved with evidence collection and notes
 - **Threat Hunt** -- Hypothesis workspace with 12 pre-built hunt queries and finding bookmarks
 - **Compliance** -- Sample scoring against NIST CSF 2.0, CIS Controls v8, and SOC 2 Type II
@@ -39,6 +39,12 @@ CITADEL is designed to run inside the Darknode web platform. It can also be impo
 ```js
 import { renderCitadel, cleanupCitadel } from './citadel.js';
 renderCitadel(document.getElementById('app'));
+```
+
+## Tests
+
+```bash
+node test/rules.test.mjs
 ```
 
 ## License
